@@ -168,6 +168,7 @@ struct {
 static const char *ascii;
 static const char *force;
 static const char *forward;
+static const char *windowed;
 static const char *nocheck;
 static const char *notrim;
 static const char *strict;
@@ -182,6 +183,7 @@ static bool norat;
 static int empty_clause;
 static int last_clause_added_in_cnf;
 static int first_clause_added_in_proof;
+
 
 static struct {
   struct char_map marks;
@@ -206,6 +208,26 @@ static struct {
   struct int_map used;
   struct int_map map;
 } clauses;
+
+// We implement a windowed forward proof checker.
+// The key idea is that every clause is reference counted, starting at a count of 1
+// to indicate its own liveness. When a clause is deleted, its reference count is
+// reduced by 1. If the count is now zero, the clause can be deleted from memory, and
+// the reference counts of its antecedents are similarly updated recursively.
+// When the proof window fills to the max amount, we try to prove each clause in the
+// window with a non-zero refcount in order. As they are proven, they decrement the
+// refcount of their antecedents which can trigger memory cleanup for earlier clauses
+// that are no longer used.
+//
+// The aim of this procedure is to have the strong memory performance of forwards checking
+// (as clauses are deleted regularly) with the runtime performance of proof trimming.
+// We are effectively doing proof trimming within the window before forwards checking it.
+static struct {
+  struct int_map refcount;
+  int start;
+  int count;
+  int max_count;
+} proof_window;
 
 static void die (const char *, ...) __attribute__ ((format (printf, 1, 2)));
 static void prr (const char *, ...) __attribute__ ((format (printf, 1, 2)));
@@ -1388,6 +1410,47 @@ static void parse_cnf () {
   variables.original = header_variables;
 }
 
+static struct int_stack dec_rc_windowed_stack;
+
+static void dec_rc_windowed (int root) {
+  assert (!proof.output);
+  assert (!cnf.output);
+
+  if (root >= SIZE (proof_window.refcount))
+      return;
+
+  CLEAR (dec_rc_windowed_stack);
+  if (!is_original_clause (root))
+    PUSH (dec_rc_windowed_stack, root);
+
+  while (!EMPTY (dec_rc_windowed_stack)) {
+    // Pop antecedent and decrement rc
+    int id = abs(POP (dec_rc_windowed_stack));
+    int rc = --ACCESS (proof_window.refcount, id);
+    dbg ("decrementing refcount of %d to %d", id, rc);
+    if (rc > 0) { continue; }
+
+    // Add all antecedents to worklist if the refcount drops to 0, and decrement count
+    // of live clauses
+    if (id >= proof_window.start)
+      proof_window.count--;
+
+    int* antes = ACCESS (clauses.antecedents, id);
+    if (antes)
+      for (size_t i = 0; antes[i]; i++)
+        if (!is_original_clause (antes[i]))
+          PUSH (dec_rc_windowed_stack, antes[i]);
+
+    // Free the literals and antecedents memory
+    int** lits = &ACCESS (clauses.literals, id);
+    int** antesp = &ACCESS (clauses.antecedents, id);
+    if (*lits) free(*lits);
+    if (*antesp) free(*antesp);
+    *lits = NULL;
+    *antesp = NULL;
+  }
+}
+
 static size_t ignored_deletions = 0;
 static struct int_stack parsed_literals;
 static struct int_stack parsed_antecedents;
@@ -1486,13 +1549,47 @@ static void delete_antecedent (int other, bool binary, size_t info) {
     }
   }
 
+  if (windowed) {
+    dec_rc_windowed(other);
+  }
+
 #if !defined(NDEBUG) || defined(LOGGING)
   PUSH (parsed_antecedents, other);
 #endif
 }
 
+static void check_proof_windowed () {
+  if (!windowed)
+    return;
+
+  for (int id = proof_window.start; id < SIZE (proof_window.refcount); id++) {
+    // Skip unused deleted clauses
+    if (ACCESS (proof_window.refcount, id) <= 0) {
+      continue;
+    }
+
+    int** lits = &ACCESS (clauses.literals, id);
+    int** antes = &ACCESS (clauses.antecedents, id);
+    dbgs (*lits, "checking clause %d literals", id);
+    dbgs (*antes, "checking clause %d antecedents", id);
+    check_clause (id, *lits, *antes);
+
+    // Now that we have checked the clause, we don't actually rely on the antecedents
+    // anymore, so we can reduce their ref counts and delete them from this
+    for (int i = 0; (*antes)[i]; i++)
+      dec_rc_windowed((*antes)[i]);
+    free (*antes);
+    *antes = NULL;
+  }
+}
+
 static void parse_proof () {
   double start = process_time ();
+  proof_window.start = last_clause_added_in_cnf + 1;
+  proof_window.count = 0;
+  proof_window.max_count = 8092 * 4;
+  ZERO (dec_rc_windowed_stack);
+
   vrb ("starting parsing proof after %.2f seconds", start);
   assert (proof.input);
   input = *proof.input;
@@ -1964,6 +2061,36 @@ static void parse_proof () {
       if (checking && forward) {
         check_clause (id, l, parsed_antecedents.begin);
         dbg ("forward checked clause %d", id);
+      } else if (windowed) {
+        // printf("aaa %d %d %d %d\n", id, proof_window.start, proof_window.count, proof_window.max_count);
+        // If our count >= max_count, trigger proof phase first
+        if (proof_window.count >= proof_window.max_count) {
+            check_proof_windowed();
+            // Set the new start index to this operation
+            proof_window.start = id;
+            proof_window.count = 0;
+        }
+
+        // Copy antecedent data into main array
+        size_t bytes_antecedents = size_antecedents * sizeof (int);
+        int *a = malloc (bytes_antecedents);
+        if (!a) {
+          assert (size_antecedents);
+          die ("out-of-memory allocating antecedents of size %zu clause "
+               "%d",
+               size_antecedents - 1, id);
+        }
+        memcpy (a, parsed_antecedents.begin, bytes_antecedents);
+        ADJUST (clauses.antecedents, id);
+        ACCESS (clauses.antecedents, id) = a;
+
+        // Increment count of live clauses
+        proof_window.count++;
+        ADJUST (proof_window.refcount, id);
+        ACCESS (proof_window.refcount, id) = 1;
+        for (int i = 0; i < size_antecedents; i++)
+          ACCESS (proof_window.refcount, abs(a[i]))++;
+
       } else if (trimming || checking) {
         size_t bytes_antecedents = size_antecedents * sizeof (int);
         int *a = malloc (bytes_antecedents);
@@ -1999,6 +2126,10 @@ static void parse_proof () {
   RELEASE (clauses.deleted);
   RELEASE (clauses.added);
   RELEASE (clauses.status);
+
+  // Finish checking left over proof
+  if (windowed)
+    check_proof_windowed();
 
   if (!empty_clause) {
     if (cnf.input)
@@ -2045,7 +2176,7 @@ static inline bool mark_used (int id, int used_where) {
 
 static void trim_proof () {
 
-  if (!trimming)
+  if (!trimming || windowed)
     return;
 
   double start = process_time ();
@@ -2092,7 +2223,7 @@ static void trim_proof () {
 
 static void check_proof () {
 
-  if (!checking || forward || !empty_clause)
+  if (!checking || forward || !empty_clause || windowed)
     return;
 
   if (empty_clause && (!first_clause_added_in_proof ||
@@ -2418,6 +2549,8 @@ static void options (int argc, char **argv) {
       force = arg;
     else if (!strcmp (arg, "-S") || !strcmp (arg, "--forward"))
       forward = arg;
+    else if (!strcmp (arg, "-w") || !strcmp (arg, "--windowed"))
+      windowed = arg;
     else if (!strcmp (arg, "-l") || !strcmp (arg, "--log"))
 #ifdef LOGGING
       verbosity = INT_MAX;
