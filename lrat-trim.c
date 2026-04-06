@@ -1579,6 +1579,7 @@ void trim_and_check_window() {
 
   // Clean up window
   CLEAR (proof_window.deletions);
+  RELEASE (proof_window.status);
   ZERO (proof_window.status);
   proof_window.size = 0;
 }
