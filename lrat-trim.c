@@ -11,6 +11,8 @@ static const char * usage =
 "  -a | --ascii    output proof in ASCII format (default is binary)\n"
 "  -f | --force    overwrite CNF alike second file with proof\n"
 "  -S | --forward  forward check all added clauses eagerly\n"
+"  -w | --windowed trim and check windows of the proof\n"
+"  --window-size   the size of windows to check with -w\n"
 "  -h | --help     print this command line option summary\n"
 #ifdef LOGGING
 "  -l | --log      print all messages including logging messages\n"
@@ -1585,7 +1587,6 @@ static void parse_proof () {
   double start = process_time ();
   proof_window.start = last_clause_added_in_cnf + 1;
   proof_window.size = 0;
-  proof_window.max_size = 8092 * 16;
 
   vrb ("starting parsing proof after %.2f seconds", start);
   assert (proof.input);
@@ -2546,6 +2547,8 @@ static void options (int argc, char **argv) {
       forward = arg;
     else if (!strcmp (arg, "-w") || !strcmp (arg, "--windowed"))
       windowed = arg;
+    else if (!strcmp (arg, "--window-size") && i + 1 != argc)
+      proof_window.max_size = atoi(argv[++i]);
     else if (!strcmp (arg, "-l") || !strcmp (arg, "--log"))
 #ifdef LOGGING
       verbosity = INT_MAX;
