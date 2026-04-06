@@ -1548,7 +1548,7 @@ void trim_and_check_window() {
     }
   }
 
-  // Forwards iterate the clauses in the window, checking and deleting them
+  // Forwards iterate the clauses in the window, checking them
   for (int i = 0; i < SIZE (proof_window.status); i++) {
     int id = proof_window.start + i;
     char status = ACCESS (proof_window.status, i);
@@ -1561,8 +1561,6 @@ void trim_and_check_window() {
     int* antes = ACCESS (clauses.antecedents, id);
     dbgs (lits, "checking clause %d literals", id);
     dbgs (antes, "checking clause %d antecedents", id);
-    assert (lits);
-    assert (antes);
     check_clause (id, lits, antes);
   }
 
@@ -1570,8 +1568,11 @@ void trim_and_check_window() {
   for (int i = 0; i < SIZE (proof_window.deletions); i++) {
     int id = ACCESS (proof_window.deletions, i);
     int **lits = &ACCESS (clauses.literals, id);
+    int **antes = &ACCESS (clauses.antecedents, id);
     free (*lits);
+    free (*antes);
     *lits = NULL;
+    *antes = NULL;
   }
 
   // Clean up window
@@ -1584,7 +1585,7 @@ static void parse_proof () {
   double start = process_time ();
   proof_window.start = last_clause_added_in_cnf + 1;
   proof_window.size = 0;
-  proof_window.max_size = 8092 * 4;
+  proof_window.max_size = 8092 * 16;
 
   vrb ("starting parsing proof after %.2f seconds", start);
   assert (proof.input);
