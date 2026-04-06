@@ -2532,6 +2532,8 @@ static const char *numeral (size_t i) {
 }
 
 static void options (int argc, char **argv) {
+  proof_window.max_size = 65536;
+
   for (int i = 1; i != argc; i++) {
     const char *arg = argv[i];
     if (!strcmp (arg, "-h") || !strcmp (arg, "--help")) {
