@@ -209,24 +209,27 @@ static struct {
   struct int_map map;
 } clauses;
 
-// We implement a windowed forward proof checker.
-// The key idea is that every clause is reference counted, starting at a count of 1
-// to indicate its own liveness. When a clause is deleted, its reference count is
-// reduced by 1. If the count is now zero, the clause can be deleted from memory, and
-// the reference counts of its antecedents are similarly updated recursively.
-// When the proof window fills to the max amount, we try to prove each clause in the
-// window with a non-zero refcount in order. As they are proven, they decrement the
-// refcount of their antecedents which can trigger memory cleanup for earlier clauses
-// that are no longer used.
-//
-// The aim of this procedure is to have the strong memory performance of forwards checking
-// (as clauses are deleted regularly) with the runtime performance of proof trimming.
-// We are effectively doing proof trimming within the window before forwards checking it.
 static struct {
-  struct int_map refcount;
+  // Tracks deletions that have been seen in this window so once the window has been trimmed they
+  // can be applied.
+  struct int_stack deletions;
+
+  // Tracks status within the window, using status_t bitmask
+  struct char_map status;
+  enum : char {
+    STATUS_PRESENT = 1 << 0, // A clause exists at this offset
+    STATUS_DELETED = 1 << 1, // The clause is deleted by the end of the window
+    STATUS_USED = 1 << 2,    // Marker for trimming
+  } status_t;
+
+  // Start id for the window
   int start;
-  int count;
-  int max_count;
+
+  // Number of clauses that have been added to the window
+  int size;
+
+  // size to trigger trimming/checking of the window
+  int max_size;
 } proof_window;
 
 static void die (const char *, ...) __attribute__ ((format (printf, 1, 2)));
@@ -1410,47 +1413,6 @@ static void parse_cnf () {
   variables.original = header_variables;
 }
 
-static struct int_stack dec_rc_windowed_stack;
-
-static void dec_rc_windowed (int root) {
-  assert (!proof.output);
-  assert (!cnf.output);
-
-  if (root >= SIZE (proof_window.refcount))
-      return;
-
-  CLEAR (dec_rc_windowed_stack);
-  if (!is_original_clause (root))
-    PUSH (dec_rc_windowed_stack, root);
-
-  while (!EMPTY (dec_rc_windowed_stack)) {
-    // Pop antecedent and decrement rc
-    int id = abs(POP (dec_rc_windowed_stack));
-    int rc = --ACCESS (proof_window.refcount, id);
-    dbg ("decrementing refcount of %d to %d", id, rc);
-    if (rc > 0) { continue; }
-
-    // Add all antecedents to worklist if the refcount drops to 0, and decrement count
-    // of live clauses
-    if (id >= proof_window.start)
-      proof_window.count--;
-
-    int* antes = ACCESS (clauses.antecedents, id);
-    if (antes)
-      for (size_t i = 0; antes[i]; i++)
-        if (!is_original_clause (antes[i]))
-          PUSH (dec_rc_windowed_stack, antes[i]);
-
-    // Free the literals and antecedents memory
-    int** lits = &ACCESS (clauses.literals, id);
-    int** antesp = &ACCESS (clauses.antecedents, id);
-    if (*lits) free(*lits);
-    if (*antesp) free(*antesp);
-    *lits = NULL;
-    *antesp = NULL;
-  }
-}
-
 static size_t ignored_deletions = 0;
 static struct int_stack parsed_literals;
 static struct int_stack parsed_antecedents;
@@ -1550,7 +1512,12 @@ static void delete_antecedent (int other, bool binary, size_t info) {
   }
 
   if (windowed) {
-    dec_rc_windowed(other);
+    PUSH (proof_window.deletions, other);
+    if (other >= proof_window.start) {
+      int offset = other - proof_window.start;
+      ADJUST (proof_window.status, offset);
+      ACCESS (proof_window.status, offset) |= STATUS_DELETED;
+    }
   }
 
 #if !defined(NDEBUG) || defined(LOGGING)
@@ -1558,37 +1525,66 @@ static void delete_antecedent (int other, bool binary, size_t info) {
 #endif
 }
 
-static void check_proof_windowed () {
-  if (!windowed)
-    return;
+void trim_and_check_window() {
+  // Backwards iterate the clauses in the window, marking them used as we go
+  for (int i = SIZE (proof_window.status) - 1; i >= 0; i--) {
+    int id = proof_window.start + i;
+    char status = ACCESS (proof_window.status, i);
+    bool present = status & STATUS_PRESENT;
+    bool deleted = status & STATUS_DELETED;
+    bool used = status & STATUS_USED;
 
-  for (int id = proof_window.start; id < SIZE (proof_window.refcount); id++) {
-    // Skip unused deleted clauses
-    if (ACCESS (proof_window.refcount, id) <= 0) {
+    if (!present || (deleted && !used))
       continue;
+
+    ACCESS (proof_window.status, i) |= STATUS_USED;
+
+    int* antes = ACCESS (clauses.antecedents, id);
+    assert (antes);
+    for (int j = 0; antes[j]; j++) {
+      int aid = abs(antes[j]);
+      if (aid >= proof_window.start)
+        ACCESS (proof_window.status, aid - proof_window.start) |= STATUS_USED;
     }
-
-    int** lits = &ACCESS (clauses.literals, id);
-    int** antes = &ACCESS (clauses.antecedents, id);
-    dbgs (*lits, "checking clause %d literals", id);
-    dbgs (*antes, "checking clause %d antecedents", id);
-    check_clause (id, *lits, *antes);
-
-    // Now that we have checked the clause, we don't actually rely on the antecedents
-    // anymore, so we can reduce their ref counts and delete them from this
-    for (int i = 0; (*antes)[i]; i++)
-      dec_rc_windowed((*antes)[i]);
-    free (*antes);
-    *antes = NULL;
   }
+
+  // Forwards iterate the clauses in the window, checking and deleting them
+  for (int i = 0; i < SIZE (proof_window.status); i++) {
+    int id = proof_window.start + i;
+    char status = ACCESS (proof_window.status, i);
+    bool used = status & STATUS_USED;
+
+    if (!used)
+      continue;
+
+    int* lits = ACCESS (clauses.literals, id);
+    int* antes = ACCESS (clauses.antecedents, id);
+    dbgs (lits, "checking clause %d literals", id);
+    dbgs (antes, "checking clause %d antecedents", id);
+    assert (lits);
+    assert (antes);
+    check_clause (id, lits, antes);
+  }
+
+  // Delete any clauses scheduled for deletion in this window
+  for (int i = 0; i < SIZE (proof_window.deletions); i++) {
+    int id = ACCESS (proof_window.deletions, i);
+    int **lits = &ACCESS (clauses.literals, id);
+    free (*lits);
+    *lits = NULL;
+  }
+
+  // Clean up window
+  CLEAR (proof_window.deletions);
+  ZERO (proof_window.status);
+  proof_window.size = 0;
 }
 
 static void parse_proof () {
   double start = process_time ();
   proof_window.start = last_clause_added_in_cnf + 1;
-  proof_window.count = 0;
-  proof_window.max_count = 8092 * 4;
-  ZERO (dec_rc_windowed_stack);
+  proof_window.size = 0;
+  proof_window.max_size = 8092 * 4;
 
   vrb ("starting parsing proof after %.2f seconds", start);
   assert (proof.input);
@@ -2062,13 +2058,11 @@ static void parse_proof () {
         check_clause (id, l, parsed_antecedents.begin);
         dbg ("forward checked clause %d", id);
       } else if (windowed) {
-        // printf("aaa %d %d %d %d\n", id, proof_window.start, proof_window.count, proof_window.max_count);
-        // If our count >= max_count, trigger proof phase first
-        if (proof_window.count >= proof_window.max_count) {
-            check_proof_windowed();
+        // If our size >= max_size, trigger proof phase first
+        if (proof_window.size >= proof_window.max_size) {
+            trim_and_check_window();
             // Set the new start index to this operation
             proof_window.start = id;
-            proof_window.count = 0;
         }
 
         // Copy antecedent data into main array
@@ -2084,13 +2078,10 @@ static void parse_proof () {
         ADJUST (clauses.antecedents, id);
         ACCESS (clauses.antecedents, id) = a;
 
-        // Increment count of live clauses
-        proof_window.count++;
-        ADJUST (proof_window.refcount, id);
-        ACCESS (proof_window.refcount, id) = 1;
-        for (int i = 0; i < size_antecedents; i++)
-          ACCESS (proof_window.refcount, abs(a[i]))++;
-
+        int offset = id - proof_window.start;
+        ADJUST (proof_window.status, offset);
+        ACCESS (proof_window.status, offset) |= STATUS_PRESENT;
+        proof_window.size++;
       } else if (trimming || checking) {
         size_t bytes_antecedents = size_antecedents * sizeof (int);
         int *a = malloc (bytes_antecedents);
@@ -2128,8 +2119,11 @@ static void parse_proof () {
   RELEASE (clauses.status);
 
   // Finish checking left over proof
-  if (windowed)
-    check_proof_windowed();
+  if (windowed) {
+    assert (empty_clause);
+    ACCESS (proof_window.status, empty_clause - proof_window.start) |= STATUS_USED;
+    trim_and_check_window();
+  }
 
   if (!empty_clause) {
     if (cnf.input)
